@@ -4,7 +4,7 @@ import subprocess
 import threading
 from urllib.parse import parse_qs, urlparse
 
-REPO_PATH = Path(__file__).resolve().parent
+REPO_PATH = Path(__file__).resolve().parents[1]
 PORT = 8765
 
 
