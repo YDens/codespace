@@ -3,6 +3,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import socket
 import subprocess
 import threading
 from urllib.parse import parse_qs, urlparse
@@ -11,6 +14,7 @@ from notepad_agent import run_notepad
 
 REPO_PATH = Path(__file__).resolve().parents[1]
 PORT = 8765
+TASK_ACCEPTED = "Поручение принято. Чтобы узнать результат, спросите статус."
 
 
 def load_secret_token(key_name: str = "ALICE_GIT_TOKEN") -> str:
@@ -30,8 +34,24 @@ def load_secret_token(key_name: str = "ALICE_GIT_TOKEN") -> str:
 SECRET_TOKEN = load_secret_token()
 PC_TOKEN = load_secret_token("ALICE_PC_TOKEN")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY") or load_secret_token("GROQ_API_KEY")
+CODEX_THREAD_ID = os.getenv("ALICE_CODEX_THREAD_ID") or load_secret_token("ALICE_CODEX_THREAD_ID")
+CODEX_COMMAND = re.compile(r"(?:кодекс|codex)(?:[\s,.:!?]+(.*))?", re.IGNORECASE | re.DOTALL)
+queued_requests = {}
 agent_lock = threading.Lock()
 agent_status = "Поручений для агента пока не было."
+
+
+def codex_executable():
+    executable = shutil.which("codex.exe")
+    if executable:
+        return executable
+    local_app_data = os.getenv("LOCALAPPDATA")
+    if local_app_data:
+        bin_dir = Path(local_app_data) / "OpenAI" / "Codex" / "bin"
+        candidates = [path for path in bin_dir.glob("*/codex.exe") if path.is_file()]
+        if candidates:
+            return str(max(candidates, key=lambda path: path.stat().st_mtime))
+    return "codex.exe"
 
 
 def run_codex(command):
@@ -45,7 +65,7 @@ def run_codex(command):
     )
     try:
         result = subprocess.run(
-            ["codex.exe", "exec", "--ephemeral", "--sandbox", "read-only", "--json", "-"],
+            [codex_executable(), "exec", "--ephemeral", "--sandbox", "read-only", "--json", "-"],
             cwd=Path(__file__).resolve().parent,
             input=prompt,
             capture_output=True,
@@ -56,7 +76,7 @@ def run_codex(command):
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
     except FileNotFoundError:
-        return "Не удалось найти программу Codex в PATH."
+        return "Не удалось найти установленную программу Codex."
     except subprocess.TimeoutExpired:
         return "Codex не закончил поручение за две минуты."
 
@@ -71,6 +91,29 @@ def run_codex(command):
         if event.get("type") == "item.completed" and item.get("type") == "agent_message":
             answer = item["text"].strip()
     return answer[:900] or "Codex завершился без текстового ответа."
+
+
+def queue_codex(command):
+    try:
+        result = subprocess.run(
+            [
+                codex_executable(), "queue", "--thread", CODEX_THREAD_ID, "--message",
+                f"Поручение через Алису:\n{command}",
+            ],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True,
+            timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except FileNotFoundError:
+        return "Не удалось найти установленную программу Codex."
+    except subprocess.TimeoutExpired:
+        return "Codex не подтвердил доставку. Проверьте, появилось ли поручение в чате."
+
+    if result.returncode:
+        print(f"Очередь Codex завершилась с кодом {result.returncode}.", flush=True)
+        return "Codex не принял поручение. Проверьте, что целевой чат открыт."
+    return "Поручение поставлено в очередь. Ответ можно посмотреть в чате Codex."
 
 
 def run_agent_in_background(run, command):
@@ -134,7 +177,8 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < length <= 65_536:
                 raise ValueError("Недопустимый размер запроса")
             payload = json.loads(self.rfile.read(length))
-            command = payload.get("request", {}).get("command", "").strip()
+            request = payload.get("request", {})
+            command = request.get("command", "").strip()
         except (ValueError, AttributeError, TimeoutError):
             self.send_error(400)
             return
@@ -144,13 +188,27 @@ class Handler(BaseHTTPRequestHandler):
             print(f"Алиса передала: {command}", flush=True)
             answer = "Эту команду я пока не умею выполнять."
             phrase = command.casefold().rstrip(" .!?")
+            codex_match = CODEX_COMMAND.fullmatch(command)
             if phrase in {"статус", "результат"}:
                 answer = agent_status
-            elif phrase.partition(" ")[0].rstrip(",.:") in {"кодекс", "codex"}:
-                task = command.partition(" ")[2].strip()
-                answer = (
-                    self.start_agent(run_codex, task) if task else "Что поручить Codex?"
-                )
+            elif codex_match:
+                original = request.get("original_utterance")
+                if isinstance(original, str):
+                    codex_match = CODEX_COMMAND.fullmatch(original.strip()) or codex_match
+                task = (codex_match.group(1) or "").strip()
+                if not task:
+                    answer = "Что поручить Codex?"
+                elif CODEX_THREAD_ID:
+                    answer = self.queue_request(task, payload.get("session"))
+                else:
+                    answer = self.start_agent(run_codex, task)
+            elif CODEX_THREAD_ID:
+                session = payload.get("session")
+                original = request.get("original_utterance")
+                # On skill activation the original utterance can include the skill's name.
+                if isinstance(session, dict) and session.get("new") is False and isinstance(original, str):
+                    command = original.strip() or command
+                answer = self.queue_request(command, session)
             elif phrase == "открой блокнот":
                 try:
                     subprocess.Popen(["notepad.exe"])
@@ -183,6 +241,23 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def queue_request(self, task, session):
+        request_id = None
+        if isinstance(session, dict):
+            session_id = session.get("session_id")
+            message_id = session.get("message_id")
+            if isinstance(session_id, str) and type(message_id) is int:
+                request_id = (session_id, message_id)
+        if request_id in queued_requests:
+            return queued_requests[request_id]
+
+        answer = self.start_agent(queue_codex, task)
+        if request_id is not None and answer == TASK_ACCEPTED:
+            queued_requests[request_id] = answer
+            if len(queued_requests) > 1024:
+                del queued_requests[next(iter(queued_requests))]
+        return answer
+
     def start_agent(self, run, command):
         global agent_status
         if not agent_lock.acquire(blocking=False):
@@ -196,11 +271,20 @@ class Handler(BaseHTTPRequestHandler):
             agent_status = "Не удалось запустить агента."
             agent_lock.release()
             return agent_status
-        return "Поручение принято. Чтобы узнать результат, спросите статус."
+        return TASK_ACCEPTED
 
     def log_message(self, format, *args):
         pass
 
 
+class AliceServer(HTTPServer):
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 if __name__ == "__main__":
-    HTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    AliceServer(("127.0.0.1", PORT), Handler).serve_forever()
